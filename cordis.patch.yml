@@ -1,8 +1,7 @@
-- insert:
-    - id: llm-pi-ai-shenkongdu
-      name: '@deepseek-ai/dsh-llm-pi-ai/provider'
-      config:
-        provider: shenkongdu
+- id: llm-pi-ai
+  config:
+    providers:
+      shenkongdu:
         displayName: 深空渡 Shenkongdu
         apiKeyEnv: SHENKONGDU_API_KEY
         api: openai-completions
@@ -56,5 +55,6 @@
             contextWindow: 131072
             maxTokens: 32768
             input: [text]
+- insert:
     - id: shenkongdu-tools
       name: '@sinogate/dsh-plugin-shenkongdu'
