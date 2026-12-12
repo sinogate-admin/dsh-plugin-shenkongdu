@@ -1,0 +1,48 @@
+{
+  "name": "@sinogate/dsh-plugin-shenkongdu",
+  "version": "0.1.1",
+  "description": "深空渡（Shenkongdu）DeepSeek Harness 插件：一键接入 DeepSeek V4.1、Qwen4-Max、GLM-5.4、Kimi-K3.1-Pro 等国产旗舰模型（全天优于官价 + 多上游 Failover），并内置生图与多模型对比工具。",
+  "license": "MIT",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "cordis",
+    "shenkongdu",
+    "deepseek",
+    "qwen",
+    "glm",
+    "kimi",
+    "llm-gateway"
+  ],
+  "homepage": "https://shenkongdu.com/docs/use-cases/deepseek-harness",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sinogate-admin/dsh-plugin-shenkongdu.git"
+  },
+  "author": "Hangzhou Shenkongdu Technology Co., Ltd. <contact@shenkongdu.com>",
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=20.0.0",
+    "dsh": ">=0.2.0"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-tools": ">=0.2.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
