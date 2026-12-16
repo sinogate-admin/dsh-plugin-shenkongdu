@@ -467,7 +467,7 @@ export function apply(ctx) {
         },
         models: {
           type: 'string',
-          description: '逗号分隔的模型 ID 列表（2–4 个），默认 deepseek-v4.1-flash-1017,qwen4-max,glm-5.4',
+          description: '逗号分隔的模型 ID 列表（2–4 个），默认 deepseek-v4.1-flash-1214,qwen4-max,glm-5.4',
         },
       },
       output: {
@@ -476,7 +476,7 @@ export function apply(ctx) {
       },
       async execute(args, exec) {
         const apiKey = await requireApiKey(ctx)
-        const modelIds = (args.models || 'deepseek-v4.1-flash-1017,qwen4-max,glm-5.4')
+        const modelIds = (args.models || 'deepseek-v4.1-flash-1214,qwen4-max,glm-5.4')
           .split(',')
           .map((s) => s.trim())
           .filter(Boolean)

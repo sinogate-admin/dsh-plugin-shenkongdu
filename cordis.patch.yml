@@ -10,8 +10,8 @@
           mode: normal
           maxRetries: 3
         models:
-          - id: deepseek-v4.1-flash-1017
-            name: DeepSeek-V4.1-Flash
+          - id: deepseek-v4.1-flash-1214
+            name: DeepSeek-V4.1-Flash-1214
             contextWindow: 1048576
             maxTokens: 128000
             input: [text, image]
