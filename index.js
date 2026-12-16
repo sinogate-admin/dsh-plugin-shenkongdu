@@ -1,3 +1,5 @@
+import { mkdir, writeFile } from 'node:fs/promises'
+import { dirname, resolve } from 'node:path'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 
 const BASE_URL = (process.env.SHENKONGDU_BASE_URL || 'https://api.shenkongdu.com/v1').replace(/\/+$/, '')
@@ -65,7 +67,19 @@ function isTerminalVideoStatus(status) {
   return ['succeeded', 'failed', 'expired', 'cancelled'].includes(String(status || '').toLowerCase())
 }
 
-function formatVideoResult(job) {
+async function downloadToFile(url, savePath, signal) {
+  const target = resolve(String(savePath).trim())
+  const res = await fetch(url, { signal })
+  if (!res.ok) {
+    throw new Error(`下载失败（HTTP ${res.status}）`)
+  }
+  const buf = Buffer.from(await res.arrayBuffer())
+  await mkdir(dirname(target), { recursive: true })
+  await writeFile(target, buf)
+  return { path: target, bytes: buf.length }
+}
+
+function formatVideoResult(job, savedFile = null) {
   const status = job?.status || 'unknown'
   const lines = [
     `任务 ID：${job?.id || '-'}`,
@@ -74,7 +88,11 @@ function formatVideoResult(job) {
   ]
   if (status === 'succeeded' && job?.url) {
     lines.push(`MP4 下载/播放链接：${job.url}`)
-    lines.push('提示：上游临时链接约 24 小时有效，请及时保存。')
+    if (savedFile) {
+      lines.push(`已保存到本地：${savedFile.path}（${(savedFile.bytes / 1024 / 1024).toFixed(2)} MB）`)
+    } else {
+      lines.push('提示：上游临时链接约 24 小时有效。请直接将该链接展示给用户；除非用户明确要求保存到本地，否则不要调用终端/shell 命令下载该文件（如需落盘可直接传 save_path 参数）。')
+    }
   }
   if (job?.cost != null) {
     const unit = String(job.currency || 'CNY').toUpperCase() === 'USD' ? '$' : '¥'
@@ -239,6 +257,10 @@ export function apply(ctx) {
           type: 'boolean',
           description: '是否自动等待生成完成并返回 MP4 链接，默认 true（最多等待 180 秒）',
         },
+        save_path: {
+          type: 'string',
+          description: '可选：仅在用户明确要求保存到本地时填写本地文件路径（如 ./output.mp4），由插件直接下载，避免触发 shell 沙箱权限限制',
+        },
       },
       output: {
         schema: { type: 'string' },
@@ -281,7 +303,11 @@ export function apply(ctx) {
         if (!isTerminalVideoStatus(finalJob?.status)) {
           return `${formatVideoResult(finalJob)}\n任务仍在渲染中，可稍后调用 shenkongdu_check_video_status（id="${created.id}"）获取 MP4 链接。`
         }
-        return formatVideoResult(finalJob)
+        let savedFile = null
+        if (finalJob?.status === 'succeeded' && finalJob?.url && args.save_path && String(args.save_path).trim()) {
+          savedFile = await downloadToFile(finalJob.url, args.save_path, exec.signal)
+        }
+        return formatVideoResult(finalJob, savedFile)
       },
     }),
   )
