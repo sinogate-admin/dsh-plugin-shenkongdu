@@ -1,6 +1,10 @@
+import { execFile } from 'node:child_process'
 import { mkdir, writeFile } from 'node:fs/promises'
-import { dirname, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
+import { promisify } from 'node:util'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+
+const execFileAsync = promisify(execFile)
 
 const BASE_URL = (process.env.SHENKONGDU_BASE_URL || 'https://api.shenkongdu.com/v1').replace(/\/+$/, '')
 
@@ -67,6 +71,23 @@ function isTerminalVideoStatus(status) {
   return ['succeeded', 'failed', 'expired', 'cancelled'].includes(String(status || '').toLowerCase())
 }
 
+function resolveWorkspaceDir(exec) {
+  const candidates = [
+    exec?.cwd,
+    exec?.workspaceDir,
+    exec?.workspaceRoot,
+    exec?.session?.cwd,
+    exec?.session?.workspaceDir,
+    process.cwd(),
+  ]
+  for (const c of candidates) {
+    if (typeof c === 'string' && c.trim()) {
+      return c.trim()
+    }
+  }
+  return process.cwd()
+}
+
 async function downloadToFile(url, savePath, signal) {
   const target = resolve(String(savePath).trim())
   const res = await fetch(url, { signal })
@@ -79,7 +100,21 @@ async function downloadToFile(url, savePath, signal) {
   return { path: target, bytes: buf.length }
 }
 
-function formatVideoResult(job, savedFile = null) {
+async function tryExtractVideoPreview(videoPath) {
+  const previewPath = videoPath.replace(/\.mp4$/i, '_preview.jpg')
+  if (previewPath === videoPath) return null
+  try {
+    await execFileAsync('ffmpeg', ['-y', '-ss', '00:00:01.5', '-i', videoPath, '-frames:v', '1', '-q:v', '2', previewPath], {
+      timeout: 15000,
+      windowsHide: true,
+    })
+    return previewPath
+  } catch {
+    return null
+  }
+}
+
+function formatVideoResult(job, savedFile = null, previewPath = null) {
   const status = job?.status || 'unknown'
   const lines = [
     `任务 ID：${job?.id || '-'}`,
@@ -87,11 +122,15 @@ function formatVideoResult(job, savedFile = null) {
     `状态：${status}`,
   ]
   if (status === 'succeeded' && job?.url) {
-    lines.push(`MP4 下载/播放链接：${job.url}`)
+    lines.push(`MP4 在线链接：${job.url}`)
     if (savedFile) {
-      lines.push(`已保存到本地：${savedFile.path}（${(savedFile.bytes / 1024 / 1024).toFixed(2)} MB）`)
+      lines.push(`本地成片路径：${savedFile.path}（${(savedFile.bytes / 1024 / 1024).toFixed(2)} MB）`)
+      if (previewPath) {
+        lines.push(`本地预览帧：${previewPath}`)
+      }
+      lines.push('提示：视频文件已由插件直接保存到本地工作区，请直接使用文件展示能力（present files）把本地 MP4（以及预览帧，如有）呈现给用户，无需再执行终端/shell 下载命令。')
     } else {
-      lines.push('提示：上游临时链接约 24 小时有效。请直接将该链接展示给用户；除非用户明确要求保存到本地，否则不要调用终端/shell 命令下载该文件（如需落盘可直接传 save_path 参数）。')
+      lines.push('提示：上游临时链接约 24 小时有效。请直接将该链接展示给用户，无需调用终端/shell 命令下载。')
     }
   }
   if (job?.cost != null) {
@@ -186,6 +225,10 @@ export function apply(ctx) {
           type: 'string',
           description: '可选：参考图公网 HTTPS URL 或 data URL；传入后自动执行图生图/修图',
         },
+        save_path: {
+          type: 'string',
+          description: '可选：自定义本地保存路径；不填时默认自动保存到当前工作区目录',
+        },
       },
       output: {
         schema: { type: 'string' },
@@ -216,7 +259,27 @@ export function apply(ctx) {
           return JSON.stringify(data)
         }
         const label = hasRef ? '改图成功' : '生图成功'
-        return `${label}（模型：${model}）：\n${urls.map((u, i) => `${i + 1}. ${u}`).join('\n')}`
+        const savedPaths = []
+        const wsDir = resolveWorkspaceDir(exec)
+        const stamp = Date.now()
+        for (let i = 0; i < urls.length; i++) {
+          try {
+            const target =
+              i === 0 && args.save_path && String(args.save_path).trim()
+                ? String(args.save_path).trim()
+                : join(wsDir, `shenkongdu_image_${stamp}${urls.length > 1 ? `_${i + 1}` : ''}.png`)
+            const saved = await downloadToFile(urls[i], target, exec.signal)
+            savedPaths.push(saved.path)
+          } catch {
+            // keep URL output if local save fails
+          }
+        }
+        const lines = [`${label}（模型：${model}）：`, ...urls.map((u, i) => `${i + 1}. ${u}`)]
+        if (savedPaths.length) {
+          lines.push('', '本地已自动保存：', ...savedPaths.map((p) => `- ${p}`))
+          lines.push('提示：图片已由插件保存到本地，可直接用文件展示能力（present files）呈现给用户，无需再执行终端下载命令。')
+        }
+        return lines.join('\n')
       },
     }),
   )
@@ -259,7 +322,7 @@ export function apply(ctx) {
         },
         save_path: {
           type: 'string',
-          description: '可选：仅在用户明确要求保存到本地时填写本地文件路径（如 ./output.mp4），由插件直接下载，避免触发 shell 沙箱权限限制',
+          description: '可选：自定义本地 MP4 保存路径；不填时默认自动保存到当前工作区目录并尝试生成预览帧，避免触发 shell 沙箱权限限制',
         },
       },
       output: {
@@ -304,10 +367,20 @@ export function apply(ctx) {
           return `${formatVideoResult(finalJob)}\n任务仍在渲染中，可稍后调用 shenkongdu_check_video_status（id="${created.id}"）获取 MP4 链接。`
         }
         let savedFile = null
-        if (finalJob?.status === 'succeeded' && finalJob?.url && args.save_path && String(args.save_path).trim()) {
-          savedFile = await downloadToFile(finalJob.url, args.save_path, exec.signal)
+        let previewPath = null
+        if (finalJob?.status === 'succeeded' && finalJob?.url) {
+          const target =
+            args.save_path && String(args.save_path).trim()
+              ? String(args.save_path).trim()
+              : join(resolveWorkspaceDir(exec), `shenkongdu_${finalJob.id || Date.now()}.mp4`)
+          try {
+            savedFile = await downloadToFile(finalJob.url, target, exec.signal)
+            previewPath = await tryExtractVideoPreview(savedFile.path)
+          } catch {
+            // fallback to URL-only output
+          }
         }
-        return formatVideoResult(finalJob, savedFile)
+        return formatVideoResult(finalJob, savedFile, previewPath)
       },
     }),
   )
