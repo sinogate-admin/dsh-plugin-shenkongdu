@@ -4,7 +4,7 @@
 
 装完即在 DSH 里拥有**独立模型提供商卡片** + **生图/改图、生视频、实时余额与多模型对比工具**：
 
-- **一套 Key 调齐国产旗舰**：预置 `DeepSeek-V4.1-Flash`、`DeepSeek-V4-Pro`、`Qwen4-Max`、`Qwen3.8-Max`、`Qwen3.6-Flash`、`GLM-5.4`、`Kimi-K3.1-Pro`、`MiniMax-M2.5`、`Xing4.1-Preview (Free)`，完整支持多模态视觉输入。
+- **一套 Key 调齐国产旗舰**：预置 `DeepSeek-V4.1-Flash`、`DeepSeek-V4-Pro`、`Qwen4-Max`、`Qwen3.8-Max`、`Qwen3.6-Flash`、`GLM-5.4`、`Kimi-K3.1-Pro`、`MiniMax-M4`、`MiniMax-M3.1-Flash`，完整支持多模态视觉输入。
 - **优于官价 + 多上游防限流**：长期享官方牌价折扣，透传上游闲时与上下文缓存优惠，支持微信 / 支付宝充值与企业对公发票。
 - **内置 6 个 Agent 工具（v0.2.0）**：
   - `shenkongdu_list_models`：实时查询深空渡在线对话、生图与生视频模型目录
