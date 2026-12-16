@@ -17,6 +17,16 @@ async function resolveApiKey(ctx) {
   return (process.env.SHENKONGDU_API_KEY || '').trim()
 }
 
+async function requireApiKey(ctx) {
+  const apiKey = await resolveApiKey(ctx)
+  if (!apiKey) {
+    throw new Error(
+      '未检测到深空渡 API 密钥：请在 DSH「设置 → 模型 → 深空渡 Shenkongdu」中填入密钥并保存，或设置环境变量 SHENKONGDU_API_KEY。',
+    )
+  }
+  return apiKey
+}
+
 async function fetchJson(url, options = {}) {
   const res = await fetch(url, options)
   const text = await res.text()
@@ -33,6 +43,66 @@ async function fetchJson(url, options = {}) {
   return data
 }
 
+function sleep(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason || new Error('Aborted'))
+      return
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    function onAbort() {
+      clearTimeout(timer)
+      reject(signal.reason || new Error('Aborted'))
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+function isTerminalVideoStatus(status) {
+  return ['succeeded', 'failed', 'expired', 'cancelled'].includes(String(status || '').toLowerCase())
+}
+
+function formatVideoResult(job) {
+  const status = job?.status || 'unknown'
+  const lines = [
+    `任务 ID：${job?.id || '-'}`,
+    `模型：${job?.model || '-'}`,
+    `状态：${status}`,
+  ]
+  if (status === 'succeeded' && job?.url) {
+    lines.push(`MP4 下载/播放链接：${job.url}`)
+    lines.push('提示：上游临时链接约 24 小时有效，请及时保存。')
+  }
+  if (job?.cost != null) {
+    const unit = String(job.currency || 'CNY').toUpperCase() === 'USD' ? '$' : '¥'
+    lines.push(`费用：${unit}${job.cost}`)
+  }
+  if (job?.error) {
+    const detail = job.error.detail || job.error.message || job.error.code || JSON.stringify(job.error)
+    lines.push(`失败原因：${detail}`)
+  }
+  return lines.join('\n')
+}
+
+async function pollVideoUntilDone(apiKey, id, maxWaitSec, signal) {
+  const deadline = Date.now() + Math.max(0, maxWaitSec) * 1000
+  let latest = await fetchJson(`${BASE_URL}/videos/${encodeURIComponent(id)}`, {
+    headers: { Authorization: `Bearer ${apiKey}` },
+    signal,
+  })
+  while (!isTerminalVideoStatus(latest?.status) && Date.now() < deadline) {
+    await sleep(5000, signal)
+    latest = await fetchJson(`${BASE_URL}/videos/${encodeURIComponent(id)}`, {
+      headers: { Authorization: `Bearer ${apiKey}` },
+      signal,
+    })
+  }
+  return latest
+}
+
 export const name = 'shenkongdu-tools'
 export const inject = ['tools']
 
@@ -40,11 +110,11 @@ export function apply(ctx) {
   ctx.tools.register(
     defineTool({
       name: 'shenkongdu_list_models',
-      description: '列出深空渡（shenkongdu.com）当前在线可用的全部大模型 ID、名称与模态（支持按关键词过滤）。',
+      description: '列出深空渡（shenkongdu.com）当前在线可用的全部大模型 ID、名称与模态（支持按关键词过滤，含对话、生图、生视频模型）。',
       parameters: {
         query: {
           type: 'string',
-          description: '可选过滤关键词，如 deepseek、qwen、glm、kimi、seedream',
+          description: '可选过滤关键词，如 deepseek、qwen、glm、kimi、seedream、seedance、wan',
         },
       },
       output: {
@@ -57,7 +127,9 @@ export function apply(ctx) {
         const q = (args.query || '').trim().toLowerCase()
         const filtered = q
           ? list.filter((m) =>
-              `${m.id || ''} ${m.display_name || ''} ${m.description || ''}`.toLowerCase().includes(q),
+              `${m.id || ''} ${m.display_name || ''} ${m.description || ''} ${(m.modalities || []).join(' ')}`
+                .toLowerCase()
+                .includes(q),
             )
           : list
         if (!filtered.length) {
@@ -76,20 +148,25 @@ export function apply(ctx) {
   ctx.tools.register(
     defineTool({
       name: 'shenkongdu_generate_image',
-      description: '调用深空渡图像生成 API（默认 dola-seedream-5-5-261028）生成图片并返回图片 URL。需配置 SHENKONGDU_API_KEY。',
+      description:
+        '调用深空渡图像生成或参考图编辑 API（默认 dola-seedream-5-5-261028）生成图片并返回 URL。传入 image_url 时自动走图生图编辑。需配置 SHENKONGDU_API_KEY。',
       parameters: {
         prompt: {
           type: 'string',
           required: true,
-          description: '生图提示词（支持中英文）',
+          description: '生图或改图提示词（支持中英文）',
         },
         model: {
           type: 'string',
-          description: '模型 ID，默认 dola-seedream-5-5-261028',
+          description: '模型 ID，默认 dola-seedream-5-5-261028（也可用 qwen-image-3.0、wan2.7-image 等）',
         },
         size: {
           type: 'string',
           description: '分辨率，如 1024x1024、2K、1920x1080（可选）',
+        },
+        image_url: {
+          type: 'string',
+          description: '可选：参考图公网 HTTPS URL 或 data URL；传入后自动执行图生图/修图',
         },
       },
       output: {
@@ -97,16 +174,17 @@ export function apply(ctx) {
         render: (_args, value) => [{ type: 'text', text: value }],
       },
       async execute(args, exec) {
-        const apiKey = await resolveApiKey(ctx)
-        if (!apiKey) {
-          throw new Error('未检测到深空渡 API 密钥：请在 DSH「设置 → 模型 → 深空渡 Shenkongdu」中填入密钥并保存，或设置环境变量 SHENKONGDU_API_KEY。')
-        }
+        const apiKey = await requireApiKey(ctx)
+        const model = args.model || 'dola-seedream-5-5-261028'
+        const hasRef = Boolean(args.image_url && String(args.image_url).trim())
         const body = {
-          model: args.model || 'dola-seedream-5-5-261028',
+          model,
           prompt: args.prompt,
         }
         if (args.size) body.size = args.size
-        const data = await fetchJson(`${BASE_URL}/images/generations`, {
+        if (hasRef) body.image = String(args.image_url).trim()
+        const endpoint = hasRef ? `${BASE_URL}/images/edits` : `${BASE_URL}/images/generations`
+        const data = await fetchJson(endpoint, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -119,7 +197,161 @@ export function apply(ctx) {
         if (!urls.length) {
           return JSON.stringify(data)
         }
-        return `生成成功（模型：${body.model}）：\n${urls.map((u, i) => `${i + 1}. ${u}`).join('\n')}`
+        const label = hasRef ? '改图成功' : '生图成功'
+        return `${label}（模型：${model}）：\n${urls.map((u, i) => `${i + 1}. ${u}`).join('\n')}`
+      },
+    }),
+  )
+
+  ctx.tools.register(
+    defineTool({
+      name: 'shenkongdu_generate_video',
+      description:
+        '调用深空渡视频生成 API（支持 Seedance 2.0 / 2.5、Wan 3.0 等文生视频与图生视频），默认自动等待成片并返回 MP4 下载链接。需配置 SHENKONGDU_API_KEY。',
+      parameters: {
+        prompt: {
+          type: 'string',
+          required: true,
+          description: '视频画面与镜头运动描述（支持中英文）',
+        },
+        model: {
+          type: 'string',
+          description:
+            '视频模型 ID，默认 dreamina-seedance-2-0-fast-260128（也可用 doubao-seedance-2-5-flash、doubao-seedance-2-5、wan3.0-video 等）',
+        },
+        image_url: {
+          type: 'string',
+          description: '可选：首帧图片公网 HTTPS URL 或 data URL，传入后自动走图生视频（i2v）',
+        },
+        duration: {
+          type: 'number',
+          description: '视频时长（秒），默认 5',
+        },
+        resolution: {
+          type: 'string',
+          description: '清晰度：480P / 720P / 1080P，默认 720P',
+        },
+        ratio: {
+          type: 'string',
+          description: '画面比例：16:9 / 9:16 / 1:1 / 4:3 / 3:4（Seedance 2.5 图生视频自动适配首帧比例，可不填）',
+        },
+        wait: {
+          type: 'boolean',
+          description: '是否自动等待生成完成并返回 MP4 链接，默认 true（最多等待 180 秒）',
+        },
+      },
+      output: {
+        schema: { type: 'string' },
+        render: (_args, value) => [{ type: 'text', text: value }],
+      },
+      async execute(args, exec) {
+        const apiKey = await requireApiKey(ctx)
+        const model = (args.model || 'dreamina-seedance-2-0-fast-260128').trim()
+        const body = {
+          model,
+          prompt: args.prompt,
+          duration: Number(args.duration) > 0 ? Math.round(Number(args.duration)) : 5,
+          resolution: (args.resolution || '720P').trim(),
+        }
+        const imageUrl = args.image_url ? String(args.image_url).trim() : ''
+        if (imageUrl) {
+          body.image_url = imageUrl
+        }
+        const isSeedance25I2v = imageUrl && model.toLowerCase().includes('seedance-2-5')
+        if (args.ratio && !isSeedance25I2v) {
+          body.ratio = String(args.ratio).trim()
+        }
+
+        const created = await fetchJson(`${BASE_URL}/videos`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${apiKey}`,
+          },
+          body: JSON.stringify(body),
+          signal: exec.signal,
+        })
+
+        const shouldWait = args.wait !== false
+        if (!shouldWait || !created?.id) {
+          return `${formatVideoResult(created)}\n可使用 shenkongdu_check_video_status 传入任务 ID 查询进度。`
+        }
+
+        const finalJob = await pollVideoUntilDone(apiKey, created.id, 180, exec.signal)
+        if (!isTerminalVideoStatus(finalJob?.status)) {
+          return `${formatVideoResult(finalJob)}\n任务仍在渲染中，可稍后调用 shenkongdu_check_video_status（id="${created.id}"）获取 MP4 链接。`
+        }
+        return formatVideoResult(finalJob)
+      },
+    }),
+  )
+
+  ctx.tools.register(
+    defineTool({
+      name: 'shenkongdu_check_video_status',
+      description: '查询深空渡视频生成任务状态，若仍在渲染可自动等待一段时间后返回最新进度或 MP4 链接。需配置 SHENKONGDU_API_KEY。',
+      parameters: {
+        id: {
+          type: 'string',
+          required: true,
+          description: '视频任务 ID（例如 vid_xxx）',
+        },
+        wait_seconds: {
+          type: 'number',
+          description: '可选：最多等待秒数（默认 25，最大 120）',
+        },
+      },
+      output: {
+        schema: { type: 'string' },
+        render: (_args, value) => [{ type: 'text', text: value }],
+      },
+      async execute(args, exec) {
+        const apiKey = await requireApiKey(ctx)
+        const waitSec = Math.min(120, Math.max(0, Number(args.wait_seconds ?? 25) || 0))
+        const job = await pollVideoUntilDone(apiKey, String(args.id).trim(), waitSec, exec.signal)
+        return formatVideoResult(job)
+      },
+    }),
+  )
+
+  ctx.tools.register(
+    defineTool({
+      name: 'shenkongdu_get_balance',
+      description: '查询当前深空渡 API Key 对应的实时可用余额、代金券余额与单 Key 消费上限/已用额度。需配置 SHENKONGDU_API_KEY。',
+      parameters: {},
+      output: {
+        schema: { type: 'string' },
+        render: (_args, value) => [{ type: 'text', text: value }],
+      },
+      async execute(_args, exec) {
+        const apiKey = await requireApiKey(ctx)
+        const data = await fetchJson(`${BASE_URL}/balance`, {
+          headers: { Authorization: `Bearer ${apiKey}` },
+          signal: exec.signal,
+        })
+        const lines = [
+          `可用余额：${data.available_balance_display ?? data.available_balance ?? '-'}（${data.currency || 'CNY'}）`,
+        ]
+        if (data.cash_balance_display != null) {
+          lines.push(`现金余额：${data.cash_balance_display}`)
+        }
+        if (data.voucher_balance_display != null) {
+          lines.push(`代金券/体验券余额：${data.voucher_balance_display}`)
+        }
+        if (data.api_key) {
+          const k = data.api_key
+          lines.push(`当前 Key：${k.prefix || '-'}（状态：${k.status || '-'}）`)
+          if (k.spend_used_display != null) {
+            lines.push(`该 Key 累计已用：${k.spend_used_display}`)
+          }
+          if (k.spend_limit_display != null) {
+            lines.push(`该 Key 消费上限：${k.spend_limit_display}（剩余：${k.spend_remaining_display ?? '-'}）`)
+          }
+        }
+        if (data.topup_url) {
+          lines.push(`充值入口：${data.topup_url}`)
+        }
+        return lines.join('\n')
       },
     }),
   )
@@ -144,10 +376,7 @@ export function apply(ctx) {
         render: (_args, value) => [{ type: 'text', text: value }],
       },
       async execute(args, exec) {
-        const apiKey = await resolveApiKey(ctx)
-        if (!apiKey) {
-          throw new Error('未检测到深空渡 API 密钥：请在 DSH「设置 → 模型 → 深空渡 Shenkongdu」中填入密钥并保存，或设置环境变量 SHENKONGDU_API_KEY。')
-        }
+        const apiKey = await requireApiKey(ctx)
         const modelIds = (args.models || 'deepseek-v4.1-flash-1017,qwen4-max,glm-5.4')
           .split(',')
           .map((s) => s.trim())
